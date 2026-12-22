@@ -12,7 +12,7 @@ license = { text = "MIT" }
 authors = [{ name = "RealUptime", email = "support@realuptime.io" }]
 
 [project.urls]
-Homepage = "https://realuptime.io/error-tracking"
+Homepage = "https://realuptime.io/errors"
 Repository = "https://github.com/RealUptimeHQ/realuptime-errors-py"
 Issues = "https://github.com/RealUptimeHQ/realuptime-errors-py/issues"
 
