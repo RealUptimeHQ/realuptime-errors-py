@@ -83,11 +83,6 @@ _AWS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
 _CARD_RE = re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)")
 _HEX_RE = re.compile(r"\b[0-9a-fA-F]{32,}\b")
 _BASE64_RE = re.compile(r"(?<![A-Za-z0-9+_=-])[A-Za-z0-9+_-]{40,}={0,2}")
-# name=value pairs (REA-1260); the value class spells out JavaScript's \s so
-# all five SDKs and the server end a value at the same characters.
-_JS_SPACE = "\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
-_KEY_VALUE_RE = re.compile(r"([A-Za-z0-9_.\[\]-]{1,64})=([^&#;,\"'<>" + _JS_SPACE + r"]+)")
-
 # Key-name denylist (REA-474): see errors-js/scrub.ts's module doc
 # for the full rationale. Matched against whole camelCase/snake_case
 # segments (and contiguous joins of them) so "tokenizer" and "authentic"
@@ -127,7 +122,10 @@ def _key_segments(key: str) -> "list[str]":
 
 
 def is_key_denylisted(key: str) -> bool:
-    segments = _key_segments(key)
+    return _segments_denylisted(_key_segments(key))
+
+
+def _segments_denylisted(segments: "list[str]") -> bool:
     for i in range(len(segments)):
         joined = ""
         for j in range(i, len(segments)):
@@ -135,6 +133,257 @@ def is_key_denylisted(key: str) -> bool:
             if joined in _KEY_DENYLIST:
                 return True
     return False
+
+
+# The named-value rule: the value after a credential name is replaced, however
+# the pair is written. The port of scrubNamed in errors-js/scrub.ts, which has
+# the full rationale: the same steps in the same order.
+_WEAK_NAMES = frozenset("auth session sig signature sid".split())
+_ERROR_TAILS = frozenset("error errors exception".split())
+_MESSAGE_TAILS = frozenset(
+    (
+        "error errors exception exceptions warning failure failures failed expired invalid "
+        "missing required rejected denied revoked mismatch malformed unauthorized unsupported unknown disabled found"
+    ).split()
+)
+_PROSE_WORDS = frozenset(
+    (
+        "null none nil undefined true false nan string number boolean bool str int bytes any object "
+        "expired invalid missing required empty blank malformed revoked rejected denied failed incorrect wrong "
+        "mismatch unexpected unauthorized unsupported unknown disabled optional not no is are was has have must "
+        "should cannot can could may the a an"
+    ).split()
+)
+_SCHEMES = frozenset("bearer basic negotiate ntlm token apikey jwt dpop".split())
+_PARAM_SCHEMES = frozenset("digest hawk oauth signature aws4-hmac-sha256".split())
+_PAIR_HEAD_RE = re.compile(
+    r"([A-Za-z0-9_.\[\]-]{1,64})(?![A-Za-z0-9_.\[\]-])(\\{0,7}[\"'`])?([ \t]{0,32})(=>|:=|={1,3}|:)([ \t]{0,32})"
+)
+_QUOTE_OPEN_RE = re.compile(r"(?:[bBuUrRfFnN]|[bB][rR]|[rR][bB]|(\\{1,7}))?[\"'`]")
+_SCHEME_RE = re.compile(r"([A-Za-z0-9-]{1,20})[ \t]{1,32}")
+_PORT_RE = re.compile(r"[0-9]{1,5}(?:[^A-Za-z0-9]|\Z)")
+_WORD_BEFORE_RE = re.compile(r"([A-Za-z]{1,16}) \Z")
+_WORD_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")
+_BARE_STOPS = frozenset("&#;,\"'<>")
+# JavaScript's \s, spelled out so every SDK ends a value at the same characters.
+_JS_SPACES = frozenset(
+    "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
+
+
+def _credential_in(segments: "list[str]") -> "tuple[bool, bool]":
+    """Weak: only everyday words mark this name. Last: its last segment does."""
+    weak, last = True, False
+    for i in range(len(segments)):
+        joined = ""
+        for j in range(i, len(segments)):
+            joined += segments[j]
+            if joined in _KEY_DENYLIST:
+                weak = weak and joined in _WEAK_NAMES
+                last = last or j == len(segments) - 1
+    return weak, last
+
+
+def _quoted_end(s: str, i: int, size: int, slashes: int, quote: str) -> "tuple[int, int]":
+    run = 0
+    while i < size:
+        if s[i] == "\\":
+            run += 1
+            i += 1
+            continue
+        if s[i] == quote:
+            if run < slashes:
+                return i - run, i - run
+            following = s[i + 1] if i + 1 < size else ""
+            if run % (2 * slashes + 2) == slashes and following not in _WORD_CHARS:
+                if slashes != 0 or following != quote:
+                    return i - slashes, i + 1
+                i += 1
+        run = 0
+        i += 1
+    return size, size
+
+
+def _group_end(s: str, i: int) -> int:
+    depth = 0
+    run = 0
+    while i < len(s):
+        c = s[i]
+        if c == "\\":
+            run += 1
+            i += 1
+            continue
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        elif c in "\"'`":
+            i = _quoted_end(s, i + 1, len(s), run, c)[1]
+            run = 0
+            continue
+        run = 0
+        i += 1
+    return len(s)
+
+
+def _bare_end(s: str, i: int, trim: bool) -> int:
+    core = i
+    while i < len(s):
+        c = s[i]
+        if c in _BARE_STOPS or c in _JS_SPACES:
+            return core
+        if c in "([{":
+            i = _group_end(s, i)
+        else:
+            i += 1
+            if trim and c in ")]}\\":
+                continue
+        core = i
+    return core
+
+
+def _prose_at(s: str, i: int) -> bool:
+    end = i
+    while end < len(s) and end - i < 16 and s[end] in _WORD_CHARS:
+        end += 1
+    if s[i:end].lower() not in _PROSE_WORDS:
+        return False
+    limit = end + 8
+    while end < len(s) and end < limit and s[end] in ".!?:)]}":
+        end += 1
+    return end == len(s) or s[end] <= " " or s[end] == "\\" or s[end] in _BARE_STOPS
+
+
+def _weak_at(s: str, i: int) -> bool:
+    if s.startswith(SCRUBBED, i):
+        return True
+    end = i
+    while end < len(s) and end - i < 64 and " " < s[end] < "\x80" and s[end] not in _BARE_STOPS:
+        end += 1
+    value = s[i:end]
+    return len(value) >= 6 and any(c in "0123456789+=" for c in value) and not _PORT_RE.match(value)
+
+
+def _line_end(s: str, start: int, value: int, quoted: bool) -> int:
+    """The end of an Authorization value: its line, or the quotes around it."""
+    size = value
+    while size < len(s) and s[size] not in "\r\n":
+        size += 1
+    if start > 0 and not quoted and s[start - 1] in "\"'`":
+        slashes = 0
+        while slashes < 7 and start - 2 - slashes >= 0 and s[start - 2 - slashes] == "\\":
+            slashes += 1
+        return _quoted_end(s, value, size, slashes, s[start - 1])[0]
+    run = 0
+    i = value
+    while i < size:
+        c = s[i]
+        if c == "\\":
+            run += 1
+            i += 1
+            continue
+        if c in "\"'`":
+            at = i - run
+            if at > value and (s[at - 1] not in " \t,(=" or s[at - 2 : at] == "=="):
+                return at
+            i = _quoted_end(s, i + 1, size, run, c)[1]
+            run = 0
+            continue
+        run = 0
+        i += 1
+    return size
+
+
+def _token_end(s: str, i: int, colon: bool) -> int:
+    end = _bare_end(s, i, colon)
+    if end == i or s[end - 1] == "=":
+        opened = _QUOTE_OPEN_RE.match(s, end)
+        if opened:
+            return _quoted_end(s, opened.end(), len(s), len(opened.group(1) or ""), s[opened.end() - 1])[1]
+    return end
+
+
+def _bare_value_end(s, start, i, quoted, colon, weak, authorization):
+    if colon and _prose_at(s, i):
+        return i
+    match = _SCHEME_RE.match(s, i)
+    if match and match.end() < len(s):
+        scheme, at = match.group(1).lower(), match.end()
+        if scheme in _SCHEMES or scheme in _PARAM_SCHEMES:
+            if colon and _prose_at(s, at):
+                return i
+            if authorization or scheme in _PARAM_SCHEMES:
+                return _line_end(s, start, i, quoted)
+            end = _token_end(s, at, colon)
+            if end > at:
+                return end
+    if authorization and colon:
+        return _line_end(s, start, i, quoted)
+    if weak and not _weak_at(s, i):
+        return i
+    return _bare_end(s, i, colon)
+
+
+def _scrub_named(s: str) -> str:
+    out = []
+    last = 0
+    match = _PAIR_HEAD_RE.search(s)
+    while match:
+        start, value, pos = match.start(), match.end(), match.end(4)
+        name, quote, sep = match.group(1), match.group(2), match.group(4)
+        head_spaced = bool(match.group(3) or match.group(5))
+        span = _named_value(s, start, value, name, quote, sep, head_spaced, last)
+        if span is not None:
+            begin, end, pos = span
+            if end > begin:
+                out.append(s[last:begin])
+                out.append(SCRUBBED)
+                last = end
+        match = _PAIR_HEAD_RE.search(s, pos)
+    if not out:
+        return s
+    out.append(s[last:])
+    return "".join(out)
+
+
+def _named_value(s, start, value, name, quote, sep, spaced, last):
+    """The value to replace and where to go on, or None when it is no pair."""
+    segments = _key_segments(name)
+    if segments in (["key"], ["id"]):
+        # "API key: x", "Session ID: x": the word before belongs to the name.
+        word = _WORD_BEFORE_RE.search(s[max(last, start - 17) : start])
+        if word:
+            segments.insert(0, word.group(1).lower())
+    if not _segments_denylisted(segments):
+        return None
+    colon = sep == ":"
+    opened = _QUOTE_OPEN_RE.match(s, value)
+    if opened:
+        if colon and not quote and segments[-1] in _ERROR_TAILS:
+            return None
+        begin = opened.end()
+        end, following = _quoted_end(s, begin, len(s), len(opened.group(1) or ""), s[begin - 1])
+        return begin, end, following
+    weak = False
+    if colon:
+        if not quote:
+            if s.startswith(":", value) or (not spaced and s.startswith("//", value)):
+                return None
+            if segments[-1] in _MESSAGE_TAILS:
+                return None
+            weak, whole = _credential_in(segments)
+            if not whole and not spaced and ("." in name or "-" in name) and _PORT_RE.match(s, value):
+                return None
+    elif sep == "=>":
+        if not quote and name[0] != "[" and (start == 0 or s[start - 1] != ":"):
+            return None
+    elif spaced:
+        return None
+    end = _bare_value_end(s, start, value, bool(quote), colon or sep == "=>", weak, segments[-1] == "authorization")
+    return (value, end, end) if end > value else None
 
 
 def _luhn_valid(digits: str) -> bool:
@@ -172,13 +421,7 @@ def scrub_string(value: str) -> str:
     out = _CARD_RE.sub(_scrub_card, out)
     out = _HEX_RE.sub(SCRUBBED, out)
     out = _BASE64_RE.sub(SCRUBBED, out)
-    out = _KEY_VALUE_RE.sub(_scrub_key_value, out)
-    return out
-
-
-def _scrub_key_value(match: "re.Match[str]") -> str:
-    key = match.group(1)
-    return "%s=%s" % (key, SCRUBBED) if is_key_denylisted(key) else match.group(0)
+    return _scrub_named(out)
 
 
 def _scrub_breadcrumb(crumb: dict) -> dict:

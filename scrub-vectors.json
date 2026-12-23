@@ -750,6 +750,146 @@
       "name": "REA-1260 name=value: names match in any case",
       "event": { "message": "PASSWORD=placeholder1&Sid=placeholder2&API_KEY=placeholder3" },
       "expected": { "message": "PASSWORD=[scrubbed]&Sid=[scrubbed]&API_KEY=[scrubbed]" }
+    },
+    {
+      "name": "named value: JSON in a message, a number and the neighbours that stay",
+      "event": {"message": "upstream rejected {\"password\": \"placeholder 1\", \"otp\": 482916, \"user\": \"ana\"}"},
+      "expected": {"message": "upstream rejected {\"password\": \"[scrubbed]\", \"otp\": [scrubbed], \"user\": \"ana\"}"}
+    },
+    {
+      "name": "named value: JSON null, true and false are not credentials",
+      "event": {"message": "{\"token\":null,\"secret\":true,\"session\":false}"},
+      "expected": {"message": "{\"token\":null,\"secret\":true,\"session\":false}"}
+    },
+    {
+      "name": "named value: JSON strings with escaped quotes and a trailing backslash",
+      "event": {"message": "{\"password\":\"a\\\"placeholder1\",\"api_key\":\"placeholder2\\\\\",\"page\":2}"},
+      "expected": {"message": "{\"password\":\"[scrubbed]\",\"api_key\":\"[scrubbed]\",\"page\":2}"}
+    },
+    {
+      "name": "named value: JSON inside a JSON string",
+      "event": {"message": "{\"body\":\"{\\\"token\\\":\\\"place\\\\\\\"holder1\\\",\\\"page\\\":2}\"}"},
+      "expected": {"message": "{\"body\":\"{\\\"token\\\":\\\"[scrubbed]\\\",\\\"page\\\":2}\"}"}
+    },
+    {
+      "name": "named value: JSON encoded three times",
+      "event": {"message": "\"{\\\"a\\\":\\\"{\\\\\\\"token\\\\\\\":\\\\\\\"placeholder1\\\\\\\",\\\\\\\"b\\\\\\\":1}\\\"}\""},
+      "expected": {"message": "\"{\\\"a\\\":\\\"{\\\\\\\"token\\\\\\\":\\\\\\\"[scrubbed]\\\\\\\",\\\\\\\"b\\\\\\\":1}\\\"}\""}
+    },
+    {
+      "name": "named value: an object or list under a credential name goes whole",
+      "event": {"message": "{\"credentials\":{\"user\":\"ana\",\"parts\":[\"place}\",\"holder1\"]},\"page\":2}"},
+      "expected": {"message": "{\"credentials\":[scrubbed],\"page\":2}"}
+    },
+    {
+      "name": "named value: JSON cut off inside the value",
+      "event": {"message": "body: {\"page\":2,\"password\":\"placeho"},
+      "expected": {"message": "body: {\"page\":2,\"password\":\"[scrubbed]"}
+    },
+    {
+      "name": "named value: an empty value stays",
+      "event": {"message": "{\"password\":\"\",\"page\":\"2\"}"},
+      "expected": {"message": "{\"password\":\"\",\"page\":\"2\"}"}
+    },
+    {
+      "name": "named value: Python dict repr, bytes included",
+      "event": {"message": "config = {'api_key': 'placeholder1', 'token': b'placeholder2', 'page': 2}"},
+      "expected": {"message": "config = {'api_key': '[scrubbed]', 'token': b'[scrubbed]', 'page': 2}"}
+    },
+    {
+      "name": "named value: Ruby hash and PHP array",
+      "event": {"message": "{:password=>\"placeholder1\", :otp=>482916, \"page\"=>2} [token] => placeholder2"},
+      "expected": {"message": "{:password=>\"[scrubbed]\", :otp=>[scrubbed], \"page\"=>2} [token] => [scrubbed]"}
+    },
+    {
+      "name": "named value: an arrow function is not a pair",
+      "event": {"message": "token => token.id; session => session.close()"},
+      "expected": {"message": "token => token.id; session => session.close()"}
+    },
+    {
+      "name": "named value: quoted values after =, spaces allowed, SQL doubled quotes",
+      "event": {"message": "password=\"placeholder 1\" ... WHERE token = 'place''holder2' AND page = 2"},
+      "expected": {"message": "password=\"[scrubbed]\" ... WHERE token = '[scrubbed]' AND page = 2"}
+    },
+    {
+      "name": "named value: a pair inside another pair's value",
+      "event": {"message": "url=https://app.example/reset?token=placeholder1&page=2"},
+      "expected": {"message": "url=https://app.example/reset?token=[scrubbed]&page=2"}
+    },
+    {
+      "name": "named value: colon form",
+      "event": {"message": "secret: placeholder1, user:ana password:placeholder2 (pwd: placeholder3)"},
+      "expected": {"message": "secret: [scrubbed], user:ana password:[scrubbed] (pwd: [scrubbed])"}
+    },
+    {
+      "name": "named value: two-word names",
+      "event": {"message": "Invalid API key: placeholder1 for Session ID: placeholder2; Primary key: 7"},
+      "expected": {"message": "Invalid API key: [scrubbed] for Session ID: [scrubbed]; Primary key: 7"}
+    },
+    {
+      "name": "named value: Authorization inside a message, scheme included",
+      "event": {"message": "curl -H \"Authorization: Bearer placeholder.1\" -H \"Proxy-Authorization: Basic placeholder2==\""},
+      "expected": {"message": "curl -H \"Authorization: [scrubbed]\" -H \"Proxy-Authorization: [scrubbed]\""}
+    },
+    {
+      "name": "named value: a scheme with parameters goes to the end of its line",
+      "event": {"message": "Authorization: Digest username=\"ana\", response=\"placeholder1\"\nHost: app.example"},
+      "expected": {"message": "Authorization: [scrubbed]\nHost: app.example"}
+    },
+    {
+      "name": "named value: prose about a credential stays",
+      "event": {"message": "token: expired. password: required; Unexpected token: } authorization: token expired"},
+      "expected": {"message": "token: expired. password: required; Unexpected token: } authorization: token expired"}
+    },
+    {
+      "name": "named value: an ordinary word that could be a password is scrubbed",
+      "event": {"message": "password: sunshine"},
+      "expected": {"message": "password: [scrubbed]"}
+    },
+    {
+      "name": "named value: auth, session and signature are also everyday words before a colon",
+      "event": {"message": "session: closed by peer; auth: connection refused; signature: mismatch; session: 3fa9c1placeholder"},
+      "expected": {"message": "session: closed by peer; auth: connection refused; signature: mismatch; session: [scrubbed]"}
+    },
+    {
+      "name": "named value: exception names, class paths, hosts, ports and file positions stay",
+      "event": {"message": "TokenExpiredError: jwt expired at Auth::Token::Check via http://auth:8080/login, auth.example.com:443, src/session.ts:12:5, session://a"},
+      "expected": {"message": "TokenExpiredError: jwt expired at Auth::Token::Check via http://auth:8080/login, auth.example.com:443, src/session.ts:12:5, session://a"}
+    },
+    {
+      "name": "named value: already scrubbed values come out unchanged",
+      "event": {"message": "{\"password\":\"[scrubbed]\",\"otp\":[scrubbed]} secret: [scrubbed] Authorization: [scrubbed]"},
+      "expected": {"message": "{\"password\":\"[scrubbed]\",\"otp\":[scrubbed]} secret: [scrubbed] Authorization: [scrubbed]"}
+    },
+    {
+      "name": "named value: breadcrumb, tag, context and source lines get the rule too",
+      "event": {"message": "x", "breadcrumbs": [{"timestamp": null, "category": null, "message": "sent {\"token\":\"placeholder1\"}", "data": {"payload": "{\"token\": \"placeholder2\"}"}}], "tags": {"note": "secret: placeholder3"}, "context": {"debug": "{'api_key': 'placeholder4'}"}, "frames": [{"file": "a.py", "function": "f", "line": 1, "inApp": true, "contextLine": "password = \"placeholder5\""}]},
+      "expected": {"message": "x", "breadcrumbs": [{"timestamp": null, "category": null, "message": "sent {\"token\":\"[scrubbed]\"}", "data": {"payload": "{\"token\": \"[scrubbed]\"}"}}], "tags": {"note": "secret: [scrubbed]"}, "context": {"debug": "{'api_key': '[scrubbed]'}"}, "frames": [{"file": "a.py", "function": "f", "line": 1, "inApp": true, "contextLine": "password = \"[scrubbed]\""}]}
+    },
+    {
+      "name": "named value: Authorization with any scheme goes to the end of its line",
+      "event": {"message": "Authorization: Token token=\"placeholder1\"\nAuthorization: Bearer \"placeholder2\"\nAuthorization: SharedKey acct:placeholder3\nAuthorization: Bearer placeholder4, Basic placeholder5\nAuthorization: Custom a=\"placeholder6\", b=placeholder7\nHost: app.example"},
+      "expected": {"message": "Authorization: [scrubbed]\nAuthorization: [scrubbed]\nAuthorization: [scrubbed]\nAuthorization: [scrubbed]\nAuthorization: [scrubbed]\nHost: app.example"}
+    },
+    {
+      "name": "named value: Authorization inside quotes goes to the closing quote",
+      "event": {"message": "{\"log\":\"sent Authorization: SharedKey acct:placeholder1\",\"page\":2} -H 'Authorization: Token token=\"placeholder2\"' {\"h\":\"Authorization: Token token=\\\"placeholder3\\\"\",\"page\":2}"},
+      "expected": {"message": "{\"log\":\"sent Authorization: [scrubbed]\",\"page\":2} -H 'Authorization: [scrubbed]' {\"h\":\"Authorization: [scrubbed]\",\"page\":2}"}
+    },
+    {
+      "name": "named value: a scheme before a quoted token, under another name",
+      "event": {"message": "token: Bearer \"placeholder1\" page 2"},
+      "expected": {"message": "token: [scrubbed] page 2"}
+    },
+    {
+      "name": "named value: a name with any ending, in YAML and settings output",
+      "event": {"message": "DB_PASSWORD_PROD: placeholder1\npassword_v2: placeholder2\ntoken_v2: placeholder3\napi_key_live: placeholder4\nclient_secret_basic: placeholder5"},
+      "expected": {"message": "DB_PASSWORD_PROD: [scrubbed]\npassword_v2: [scrubbed]\ntoken_v2: [scrubbed]\napi_key_live: [scrubbed]\nclient_secret_basic: [scrubbed]"}
+    },
+    {
+      "name": "named value: messages, hosts, ports and file positions around a credential word stay",
+      "event": {"message": "InvalidTokenError: jwt malformed; TokenExpired: again; at src/token.ts:12:5 via token-service:8080"},
+      "expected": {"message": "InvalidTokenError: jwt malformed; TokenExpired: again; at src/token.ts:12:5 via token-service:8080"}
     }
   ]
 }
