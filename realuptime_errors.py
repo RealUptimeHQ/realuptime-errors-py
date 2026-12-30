@@ -40,7 +40,7 @@ import urllib.request
 import uuid
 
 SDK_NAME = "realuptime-errors-py"
-SDK_VERSION = "0.4.3"  # x-release-please-version
+SDK_VERSION = "0.4.4"  # x-release-please-version
 
 # Mirrored from errors-js/types.ts and pinned by
 # tests/test_wire_contract.py.

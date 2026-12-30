@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.4 (2026-12-30)
+
+
+### Bug Fixes
+
+* **errors:** a capture or flush never waits for events other threads add later (REA-2348)
+* **errors:** one event that is too large no longer blocks the ones after it (REA-2348)
+* **errors:** one event that is too large no longer blocks the ones after it (REA-2348)
+
 ## 0.4.3 (2026-12-23)
 
 
