@@ -28,6 +28,7 @@ from __future__ import annotations
 import atexit
 import json
 import linecache
+import os
 import platform
 import re
 import sys
@@ -36,6 +37,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
 SDK_NAME = "realuptime-errors-py"
 SDK_VERSION = "0.4.3"  # x-release-please-version
@@ -63,6 +65,10 @@ MAX_LOCAL_VAR_LENGTH = 256
 CONTEXT_LINES = 3
 
 SEND_TIMEOUT_S = 10.0
+# The intake's body limit (maxErrorsIngestBodyBytes in its errors_parse.go).
+# Checked before sending because the intake refuses a declared length without
+# reading the body, which urllib reports as a broken pipe, not as a 413.
+MAX_BATCH_BYTES = 16 * 1024 * 1024
 BACKOFF_START_S = 5.0
 BACKOFF_MAX_S = 300.0
 
@@ -851,7 +857,14 @@ class _Transport:
     errors-js/client.ts: over_quota pauses until the reset instant,
     key_revoked disables for the process lifetime, transient failures back
     off exponentially, and client-side drops ride the next successful batch
-    as droppedClient so they reach the product's visible drop counters."""
+    as droppedClient so they reach the product's visible drop counters. A
+    batch that is too large is halved until it fits, and an event that is too
+    large on its own is dropped and counted.
+
+    One thread sends at a time, one batch per turn, so no event is sent twice
+    side by side. A caller sends or waits only until the events that were
+    there when it called are gone or delivery backs off, so events that other
+    threads add meanwhile never hold it."""
 
     def __init__(self, endpoint, opener=None, now=None, log=None):
         self._endpoint = endpoint
@@ -861,6 +874,14 @@ class _Transport:
         self._lock = threading.Lock()
         self._events: "list[dict]" = []
         self._dropped_since_report = 0
+        self._in_flight = 0
+        self._evicted_in_flight = 0
+        self._batch_size = MAX_EVENTS_PER_BATCH
+        self._enqueued = 0
+        self._turn = threading.Condition(self._lock)
+        self._sender = None
+        self._nested_target = 0
+        self._pid = os.getpid()
         self._backoff_s = 0.0
         self._next_attempt_at = 0.0
         self._paused_until = 0.0
@@ -892,89 +913,167 @@ class _Transport:
                 return
             if len(self._events) >= BUFFER_MAX:
                 self._events.pop(0)
-                self._dropped_since_report += 1
+                if self._evicted_in_flight < self._in_flight:
+                    self._evicted_in_flight += 1
+                else:
+                    self._dropped_since_report += 1
             self._events.append(event)
-        self.flush()
+            self._enqueued += 1
+            target = self._enqueued
+        self._send_until(target)
 
     def flush(self) -> None:
         """Sends what is due. Never raises."""
+        self._send_until(self._enqueued)
+
+    def _send_until(self, target: int) -> None:
+        """Returns once the first `target` events ever enqueued are gone, or
+        nothing is due."""
         try:
-            self._deliver()
+            if self._pid != os.getpid():
+                # The thread that was sending does not exist after a fork.
+                self._turn, self._sender, self._pid = threading.Condition(self._lock), None, os.getpid()
+            me = threading.get_ident()
+            if self._sender == me:
+                # Called from the log callback or a signal handler inside this
+                # thread's own turn, which sends the event after this batch.
+                self._nested_target = target
+                return
+            going = True
+            while going:
+                try:
+                    with self._turn:
+                        while self._sender is not None and self._pending(target):
+                            self._turn.wait()
+                        if not self._pending(target):
+                            return
+                        self._sender = me
+                    going = self._send_batch()
+                finally:
+                    with self._turn:
+                        if self._sender == me:
+                            self._settle()
+                            self._sender = None
+                            target = max(target, self._nested_target)
+                            self._nested_target = 0
+                            self._turn.notify_all()
         except Exception as failure:  # belt and braces: never crash the host
             self._log_once("internal", "delivery failed internally: %r" % (failure,))
 
-    def _deliver(self) -> None:
-        while True:
+    def _pending(self, target: int) -> bool:
+        return self._enqueued - len(self._events) < target and self._due()
+
+    def _due(self) -> bool:
+        now = self._now()
+        return not self._disabled and bool(self._events) and now >= self._next_attempt_at and now >= self._paused_until
+
+    def _settle(self) -> None:
+        """Counts what was evicted from a batch that did not arrive. Call with
+        the lock held."""
+        self._dropped_since_report += self._evicted_in_flight
+        self._in_flight = 0
+        self._evicted_in_flight = 0
+
+    def _commit(self, count: int) -> None:
+        """Removes the sent events. Call with the lock held."""
+        del self._events[: max(0, count - self._evicted_in_flight)]
+        self._in_flight = 0
+        self._evicted_in_flight = 0
+
+    def _shrink_or_drop(self, count: int, dropped_client: int) -> None:
+        with self._lock:
+            self._dropped_since_report += dropped_client
+            if count > 1:
+                self._batch_size = count // 2
+                return
+            self._commit(count)
+            self._dropped_since_report += 1
+        self._log_once(
+            "oversize",
+            "an event is too large for the ingest endpoint and was dropped; the events after it are still sent.",
+        )
+
+    def _send_batch(self) -> bool:
+        """Sends one batch. False when the answer says to stop for now."""
+        with self._lock:
+            self._settle()
+            if not self._due():
+                return False
+            events = self._events[: self._batch_size]
+            self._in_flight = len(events)
+            dropped_client = self._dropped_since_report
+            self._dropped_since_report = 0
+        batch = {"sdk": "%s/%s" % (SDK_NAME, SDK_VERSION), "droppedClient": dropped_client, "events": events}
+        try:
+            payload = json.dumps(batch).encode("utf-8")
+            if len(payload) > MAX_BATCH_BYTES:
+                self._shrink_or_drop(len(events), dropped_client)
+                return True
+            status, raw = self._opener(self._endpoint, payload)
+        except Exception:
             with self._lock:
-                now = self._now()
-                if self._disabled or not self._events or now < self._next_attempt_at or now < self._paused_until:
-                    return
-                events = self._events[:MAX_EVENTS_PER_BATCH]
-                dropped_client = self._dropped_since_report
-                self._dropped_since_report = 0
-            batch = {"sdk": "%s/%s" % (SDK_NAME, SDK_VERSION), "droppedClient": dropped_client, "events": events}
-            try:
-                status, raw = self._opener(self._endpoint, json.dumps(batch).encode("utf-8"))
-            except Exception:
-                with self._lock:
-                    self._dropped_since_report += dropped_client
-                self._back_off("network", "cannot reach the ingest endpoint; buffering and retrying")
-                return
-            try:
-                body = json.loads(raw) if raw else {}
-            except Exception:
-                body = {}
+                self._dropped_since_report += dropped_client
+            self._back_off("network", "cannot reach the ingest endpoint; buffering and retrying")
+            return False
+        try:
+            body = json.loads(raw) if raw else {}
+        except Exception:
+            body = {}
 
-            if 200 <= status < 300:
-                with self._lock:
-                    del self._events[: len(events)]
-                    self._backoff_s = 0.0
-                    self._next_attempt_at = 0.0
-                if body.get("overQuota"):
-                    self._pause_until((body.get("quota") or {}).get("resetsAt"))
-                    self._log_once(
-                        "over-quota",
-                        "monthly event quota reached; pausing until the window resets. "
-                        "Dropped events are counted and shown on your realuptime Errors dashboard.",
-                    )
-                    return
-                continue
-
-            reason = body.get("reason")
-            if status == 403 and reason == "key_revoked":
-                with self._lock:
-                    self._disabled = True
-                self._log_once(
-                    "revoked",
-                    "this project's ingest key was revoked; error reporting is disabled for this process. "
-                    "Rotate the key in realuptime Errors settings and redeploy with the new DSN.",
-                )
-                return
-            if status == 429 and reason == "over_quota":
-                with self._lock:
-                    del self._events[: len(events)]
-                self._pause_until(body.get("resetsAt"))
+        if 200 <= status < 300:
+            with self._lock:
+                self._commit(len(events))
+                self._batch_size = min(self._batch_size * 2, MAX_EVENTS_PER_BATCH)
+                self._backoff_s = 0.0
+                self._next_attempt_at = 0.0
+            if body.get("overQuota"):
+                self._pause_until((body.get("quota") or {}).get("resetsAt"))
                 self._log_once(
                     "over-quota",
                     "monthly event quota reached; pausing until the window resets. "
                     "Dropped events are counted and shown on your realuptime Errors dashboard.",
                 )
-                return
-            if status == 400:
-                with self._lock:
-                    del self._events[: len(events)]
-                    self._dropped_since_report += dropped_client
-                self._log_once(
-                    "malformed",
-                    "the server refused a batch as malformed: %s. This is an SDK bug worth reporting."
-                    % (body.get("error") or "no detail",),
-                )
-                continue
+                return False
+            return True
 
+        reason = body.get("reason")
+        if status == 403 and reason == "key_revoked":
             with self._lock:
+                self._disabled = True
+            self._log_once(
+                "revoked",
+                "this project's ingest key was revoked; error reporting is disabled for this process. "
+                "Rotate the key in realuptime Errors settings and redeploy with the new DSN.",
+            )
+            return False
+        if status == 429 and reason == "over_quota":
+            with self._lock:
+                self._commit(len(events))
+            self._pause_until(body.get("resetsAt"))
+            self._log_once(
+                "over-quota",
+                "monthly event quota reached; pausing until the window resets. "
+                "Dropped events are counted and shown on your realuptime Errors dashboard.",
+            )
+            return False
+        if status == 400:
+            with self._lock:
+                self._commit(len(events))
                 self._dropped_since_report += dropped_client
-            self._back_off("transient", "ingest endpoint answered %d; buffering and retrying" % status)
-            return
+            self._log_once(
+                "malformed",
+                "the server refused a batch as malformed: %s. This is an SDK bug worth reporting."
+                % (body.get("error") or "no detail",),
+            )
+            return True
+        if status == 413:
+            self._shrink_or_drop(len(events), dropped_client)
+            return True
+
+        with self._lock:
+            self._dropped_since_report += dropped_client
+        self._back_off("transient", "ingest endpoint answered %d; buffering and retrying" % status)
+        return False
 
     def _pause_until(self, resets_at) -> None:
         parsed = None
@@ -1470,6 +1569,9 @@ def _build_event(
         "fingerprint": fingerprint,
         "breadcrumbs": breadcrumbs,
         "breadcrumbsDropped": breadcrumbs_dropped,
+        # Kept when a batch is sent again, so the intake can tell a repeat
+        # from a new event (REA-2348).
+        "eventId": str(uuid.uuid4()),
     }
     # v2 fields are emitted only when NON-EMPTY, so an integration that
     # never touches the v2 API keeps producing byte-identical v1 payloads.

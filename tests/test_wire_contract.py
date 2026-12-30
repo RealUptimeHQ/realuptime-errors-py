@@ -15,6 +15,8 @@ SOURCE = os.path.join(os.path.dirname(__file__), "..", "realuptime_errors.py")
 # modules it actually uses, and nothing else, ever. It runs inside customer
 # processes; its dependency graph must be auditable at a glance.
 ALLOWED_IMPORTS = {
+    "os",
+    "uuid",
     "__future__",
     "atexit",
     "json",
@@ -77,6 +79,7 @@ class TestWireContractMirror(unittest.TestCase):
                 "breadcrumbs",
                 "breadcrumbsDropped",
                 "environment",
+                "eventId",
                 "exceptionType",
                 "fingerprint",
                 "frames",
