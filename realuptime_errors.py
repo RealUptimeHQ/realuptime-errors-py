@@ -26,6 +26,7 @@ ASGI:  app = realuptime_errors.AsgiMiddleware(app)
 from __future__ import annotations
 
 import atexit
+import contextvars
 import json
 import linecache
 import os
@@ -40,7 +41,7 @@ import urllib.request
 import uuid
 
 SDK_NAME = "realuptime-errors-py"
-SDK_VERSION = "0.4.4"  # x-release-please-version
+SDK_VERSION = "0.4.5"  # x-release-please-version
 
 # Mirrored from errors-js/types.ts and pinned by
 # tests/test_wire_contract.py.
@@ -1094,6 +1095,32 @@ class _Transport:
         self._log_once(kind, message + " (backing off).")
 
 
+class _Scope:
+    """The user, tags, context and breadcrumbs of one unit of work. Bounded at
+    WRITE time so a long-lived scope cannot grow without limit.
+
+    While `shared` is set, everything that runs for the unit (its tasks and
+    its thread-pool calls) reads and writes this one object. In every other
+    case a write goes to a copy that only the writing context sees."""
+
+    def __init__(self, state, source=None, shared=False):
+        self.state = state
+        self.lock = threading.Lock()
+        self.shared = shared
+        self.user: "dict | None" = None
+        self.tags: "dict[str, str]" = {}
+        self.context: "dict[str, str]" = {}
+        self.breadcrumbs: "list[dict]" = []
+        self.breadcrumbs_evicted = 0
+        if source is not None:
+            with source.lock:
+                self.user = source.user
+                self.tags = dict(source.tags)
+                self.context = dict(source.context)
+                self.breadcrumbs = list(source.breadcrumbs)
+                self.breadcrumbs_evicted = source.breadcrumbs_evicted
+
+
 class _State:
     def __init__(self, dsn, release, environment, allow_fields, transport, device=None, include_local_variables=False):
         self.dsn = dsn
@@ -1101,18 +1128,7 @@ class _State:
         self.environment = environment
         self.allow_fields = allow_fields
         self.transport = transport
-        # Bounded breadcrumb ring, newest last (Phase 3), plus the honesty
-        # counter: how many entries eviction has dropped since init.
-        self.breadcrumb_lock = threading.Lock()
-        self.breadcrumbs: "list[dict]" = []
-        self.breadcrumbs_evicted = 0
-        # v2 scope (REA-182): sticky identity, tags and context applied to
-        # every subsequent event. Bounded at WRITE time so a long-lived
-        # process's scope cannot grow without limit.
-        self.scope_lock = threading.Lock()
-        self.user: "dict | None" = None
-        self.tags: "dict[str, str]" = {}
-        self.context: "dict[str, str]" = {}
+        self.defaults = _Scope(self)
         self.device = device
         self.include_local_variables = include_local_variables
         # REA-264: compiled additional rules; inline ones now, the project's
@@ -1122,6 +1138,11 @@ class _State:
 
 
 _state: "_State | None" = None
+_scope_var: "contextvars.ContextVar[tuple | None]" = contextvars.ContextVar("realuptime_errors_scope", default=None)
+_context_probe: "contextvars.ContextVar" = contextvars.ContextVar("realuptime_errors_context_probe", default=None)
+_thread_local = threading.local()
+_startup_task: "contextvars.ContextVar" = contextvars.ContextVar("realuptime_errors_startup_task", default=None)
+_SCOPE_KEY = "realuptime_errors.scope"
 _hook_installed = False
 _previous_excepthook = None
 
@@ -1383,9 +1404,181 @@ def _install_excepthook():
     _hook_installed = True
 
 
+def _thread_token():
+    """An object that stands for the running thread and is never reused."""
+    token = getattr(_thread_local, "token", None)
+    if token is None:
+        token = _thread_local.token = object()
+    return token
+
+
+def _activate(scope) -> None:
+    _scope_var.set((scope, _thread_token()))
+
+
+def _active_scope() -> "_Scope | None":
+    """The scope of the running context. Where Python starts a thread with a
+    copy of its starter's context (`thread_inherit_context`), the scope in
+    that copy belongs to the starter, not to the work the thread does."""
+    entry = _scope_var.get()
+    if entry is None:
+        return None
+    scope, token = entry
+    if token is _thread_token() or not getattr(sys.flags, "thread_inherit_context", 0):
+        return scope
+    inherited = getattr(threading.current_thread(), "_context", None)
+    if inherited is None or inherited.get(_scope_var) is not entry:
+        return scope
+    probe = object()
+    reset = _context_probe.set(probe)
+    try:
+        if inherited.get(_context_probe) is probe:
+            return None
+    finally:
+        _context_probe.reset(reset)
+    aio = sys.modules.get("asyncio")
+    in_loop = aio is not None and aio._get_running_loop() is not None
+    return None if in_loop and not scope.shared else scope
+
+
+def _current_scope(state) -> "_Scope | None":
+    scope = _active_scope()
+    return scope if scope is not None and scope.state is state else None
+
+
+def _change_scope(state, change, everywhere=False) -> None:
+    """Applies `change` to the current scope. `everywhere` also applies it to
+    the defaults of every other scope when the caller is startup code."""
+    scope = _current_scope(state)
+    if scope is None or not scope.shared:
+        scope = _Scope(state, scope or state.defaults)
+        _activate(scope)
+        if everywhere and _is_startup():
+            with state.defaults.lock:
+                change(state.defaults)
+    with scope.lock:
+        change(scope)
+
+
+def _is_startup() -> bool:
+    """The main thread outside an event loop, or the ASGI lifespan's own task."""
+    aio = sys.modules.get("asyncio")
+    if aio is not None and aio._get_running_loop() is not None:
+        task = aio.current_task()
+        return task is not None and task is _startup_task.get()
+    return threading.current_thread() is threading.main_thread()
+
+
+class _Unit:
+    """One entry into a scope: what to put back, and whether to end it."""
+
+    def __init__(self, scope, previous, owner):
+        self.scope = scope
+        self.previous = previous
+        self.owner = owner
+
+
+def _open_scope(carrier=None, inherit=False) -> "_Unit | None":
+    """Starts a unit of work. When `carrier` (the request's environ or ASGI
+    scope) already belongs to one, joins it, or returns None when it is the
+    current one. Never raises."""
+    try:
+        state = _state
+        if state is None:
+            return None
+        previous = _scope_var.get()
+        scope = carrier.get(_SCOPE_KEY) if carrier is not None else None
+        joined = scope is not None and scope.shared
+        if joined and scope is _active_scope():
+            return None
+        if not joined:
+            source = (_current_scope(state) if inherit else None) or state.defaults
+            scope = _Scope(state, source, shared=True)
+            if carrier is not None:
+                carrier[_SCOPE_KEY] = scope
+        _activate(scope)
+        return _Unit(scope, previous, not joined)
+    except Exception:
+        return None
+
+
+def _open_asgi_scope(scope) -> "_Unit | None":
+    """_open_scope for one ASGI call. The lifespan is startup, not a unit."""
+    if scope.get("type") != "lifespan":
+        return _open_scope(scope)
+    try:
+        _startup_task.set(sys.modules["asyncio"].current_task())
+    except Exception:
+        pass
+    return None
+
+
+def _close_scope(unit, restore=True) -> None:
+    if unit is None:
+        return
+    if unit.owner:
+        unit.scope.shared = False
+    _scope_var.set(unit.previous if restore else None)
+
+
+class _ScopedBody:
+    """A WSGI response that is produced while the server reads it. The
+    request's scope is current during each step and ends with close()."""
+
+    def __init__(self, body, scope):
+        self._body = body
+        self._scope = scope
+        self._iterator = None
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        previous = _scope_var.get()
+        _activate(self._scope)
+        try:
+            if self._iterator is None:
+                self._iterator = iter(self._body)
+            return next(self._iterator)
+        finally:
+            _scope_var.set(previous)
+
+    def close(self):
+        previous = _scope_var.get()
+        _activate(self._scope)
+        try:
+            close = getattr(self._body, "close", None)
+            if close is not None:
+                close()
+        finally:
+            self._scope.shared = False
+            _scope_var.set(previous)
+
+
+def _is_complete_body(body, environ) -> bool:
+    """A list, or a file for the server's own sendfile path, which the server
+    recognizes by type."""
+    file_wrapper = environ.get("wsgi.file_wrapper")
+    return hasattr(body, "__len__") or (isinstance(file_wrapper, type) and isinstance(body, file_wrapper))
+
+
+def _call_wsgi(app, environ, start_response):
+    """Runs one WSGI call, and the reading of its response, as one unit."""
+    unit = _open_scope(environ)
+    try:
+        body = app(environ, start_response)
+        if unit is not None and unit.owner and not _is_complete_body(body, environ):
+            body = _ScopedBody(body, unit.scope)
+            unit.owner = False
+        return body
+    finally:
+        _close_scope(unit)
+
+
 def add_breadcrumb(message, category=None, data=None):
-    """Records one breadcrumb onto the bounded trail (Phase 3). The trail
-    rides the NEXT captured event, newest last, at most
+    """Records one breadcrumb onto the current request's, job's, task's or
+    thread's bounded trail (Phase 3). The trail rides the NEXT captured event,
+    newest last, at most
     MAX_BREADCRUMBS_PER_EVENT; older entries are evicted and the eviction
     count rides the event as breadcrumbsDropped, so a truncated trail is
     never presented as the whole story. Never raises."""
@@ -1406,18 +1599,22 @@ def add_breadcrumb(message, category=None, data=None):
             "message": _clip(message, MAX_STRING_LENGTH),
             "data": crumb_data,
         }
-        with state.breadcrumb_lock:
-            state.breadcrumbs.append(crumb)
-            if len(state.breadcrumbs) > MAX_BREADCRUMBS_PER_EVENT:
-                state.breadcrumbs.pop(0)
-                state.breadcrumbs_evicted += 1
+
+        def change(scope):
+            scope.breadcrumbs.append(crumb)
+            if len(scope.breadcrumbs) > MAX_BREADCRUMBS_PER_EVENT:
+                scope.breadcrumbs.pop(0)
+                scope.breadcrumbs_evicted += 1
+
+        _change_scope(state, change)
     except Exception:
         pass
 
 
 def set_user(user):
     """v2 (REA-182): sets the sticky identity applied to every subsequent
-    event. None clears it (sign-out).
+    event of the current request, job, task or thread. None clears it
+    (sign-out).
 
     Only id / email / username are carried; anything else on the mapping is
     ignored rather than forwarded, so handing this the whole user record
@@ -1428,23 +1625,25 @@ def set_user(user):
         state = _state
         if state is None:
             return
-        if not isinstance(user, dict):
-            with state.scope_lock:
-                state.user = None
-            return
         next_user = {}
-        for key in ("id", "email", "username"):
-            value = user.get(key)
-            if isinstance(value, str):
-                next_user[key] = _clip(value, MAX_STRING_LENGTH)
-        with state.scope_lock:
-            state.user = next_user or None
+        if isinstance(user, dict):
+            for key in ("id", "email", "username"):
+                value = user.get(key)
+                if isinstance(value, str):
+                    next_user[key] = _clip(value, MAX_STRING_LENGTH)
+
+        def change(scope):
+            scope.user = next_user or None
+
+        _change_scope(state, change)
     except Exception:
         pass
 
 
 def set_tag(key, value):
-    """v2: sets one sticky tag; a None value removes it. Tags past
+    """v2: sets one sticky tag on the current request, job, task or thread; a
+    None value removes it. A tag set at startup, on the main thread or in the
+    ASGI lifespan, applies everywhere. Tags past
     MAX_TAGS_PER_EVENT are ignored rather than evicting an existing one --
     silently replacing what the integrator set earlier is the worse
     surprise. Never raises."""
@@ -1453,15 +1652,16 @@ def set_tag(key, value):
         if state is None or not isinstance(key, str) or not key:
             return
         name = _clip(key, MAX_CONTEXT_KEY_LENGTH)
-        with state.scope_lock:
+        if value is not None and not isinstance(value, str):
+            return
+
+        def change(scope):
             if value is None:
-                state.tags.pop(name, None)
-                return
-            if not isinstance(value, str):
-                return
-            if name not in state.tags and len(state.tags) >= MAX_TAGS_PER_EVENT:
-                return
-            state.tags[name] = _clip(value, MAX_STRING_LENGTH)
+                scope.tags.pop(name, None)
+            elif name in scope.tags or len(scope.tags) < MAX_TAGS_PER_EVENT:
+                scope.tags[name] = _clip(value, MAX_STRING_LENGTH)
+
+        _change_scope(state, change, everywhere=True)
     except Exception:
         pass
 
@@ -1484,14 +1684,13 @@ def set_context(key, value=None):
         set_context({"tenant": "acme", "shard": "eu-1"})
 
     A None value removes the named entry; set_context(None) clears the whole
-    context. Never raises."""
+    context. It applies where set_tag applies. Never raises."""
     try:
         state = _state
         if state is None:
             return
         if key is None:
-            with state.scope_lock:
-                state.context = {}
+            _change_scope(state, lambda scope: scope.context.clear(), everywhere=True)
             return
         if isinstance(key, dict):
             for name, entry in key.items():
@@ -1500,15 +1699,16 @@ def set_context(key, value=None):
         if not isinstance(key, str) or not key:
             return
         name = _clip(key, MAX_CONTEXT_KEY_LENGTH)
-        with state.scope_lock:
+        if value is not None and not isinstance(value, str):
+            return
+
+        def change(scope):
             if value is None:
-                state.context.pop(name, None)
-                return
-            if not isinstance(value, str):
-                return
-            if name not in state.context and len(state.context) >= MAX_CONTEXT_ENTRIES:
-                return
-            state.context[name] = _clip(value, MAX_STRING_LENGTH)
+                scope.context.pop(name, None)
+            elif name in scope.context or len(scope.context) < MAX_CONTEXT_ENTRIES:
+                scope.context[name] = _clip(value, MAX_STRING_LENGTH)
+
+        _change_scope(state, change, everywhere=True)
     except Exception:
         pass
 
@@ -1549,15 +1749,13 @@ def _build_event(
     scope_context = {}
     device = None
     if state is not None:
-        with state.breadcrumb_lock:
-            if state.breadcrumbs:
-                breadcrumbs = list(state.breadcrumbs)
-            breadcrumbs_dropped = state.breadcrumbs_evicted
-        with state.scope_lock:
-            scope_user = dict(state.user) if state.user else None
-            scope_tags = dict(state.tags)
-            scope_context = dict(state.context)
-            device = dict(state.device) if state.device else None
+        scope = _Scope(state, _current_scope(state) or state.defaults)
+        breadcrumbs = scope.breadcrumbs or None
+        breadcrumbs_dropped = scope.breadcrumbs_evicted
+        scope_user = dict(scope.user) if scope.user else None
+        scope_tags = scope.tags
+        scope_context = scope.context
+        device = dict(state.device) if state.device else None
     event = {
         "occurredAt": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now)) + ".000Z",
         "message": _clip(message, MAX_MESSAGE_LENGTH),
@@ -1675,12 +1873,16 @@ class WsgiMiddleware:
     """Captures unhandled exceptions from a WSGI app, with the default
     minimal request context (method, path; status is unknown mid-flight and
     omitted rather than guessed). Re-raises: the middleware reports, the
-    server keeps deciding what a 500 looks like."""
+    server keeps deciding what a 500 looks like. Every request gets its own
+    user, tags, context and breadcrumbs, until its response is read."""
 
     def __init__(self, app):
         self._app = app
 
     def __call__(self, environ, start_response):
+        return _call_wsgi(self._call_and_report, environ, start_response)
+
+    def _call_and_report(self, environ, start_response):
         try:
             return self._app(environ, start_response)
         except Exception as exc:
@@ -1702,6 +1904,7 @@ class AsgiMiddleware:
         self._app = app
 
     async def __call__(self, scope, receive, send):
+        unit = _open_asgi_scope(scope)
         try:
             await self._app(scope, receive, send)
         except Exception as exc:
@@ -1714,3 +1917,5 @@ class AsgiMiddleware:
             except Exception:
                 pass
             raise
+        finally:
+            _close_scope(unit)

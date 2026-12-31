@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.5 (2026-12-31)
+
+
+### Bug Fixes
+
+* **errors:** give a new thread its own event context on every version
+* **errors:** keep the event context while a response is streamed
+* keep user, tags, context and breadcrumbs per request, job and thread
+* keep user, tags, context and breadcrumbs per request, job and thread
+
 ## 0.4.4 (2026-12-30)
 
 
