@@ -26,6 +26,7 @@ ASGI:  app = realuptime_errors.AsgiMiddleware(app)
 from __future__ import annotations
 
 import atexit
+import builtins
 import contextvars
 import json
 import linecache
@@ -41,7 +42,7 @@ import urllib.request
 import uuid
 
 SDK_NAME = "realuptime-errors-py"
-SDK_VERSION = "0.4.5"  # x-release-please-version
+SDK_VERSION = "0.5.0"  # x-release-please-version
 
 # Mirrored from errors-js/types.ts and pinned by
 # tests/test_wire_contract.py.
@@ -66,6 +67,9 @@ MAX_LOCAL_VAR_LENGTH = 256
 CONTEXT_LINES = 3
 
 SEND_TIMEOUT_S = 10.0
+# The longest the end of a program waits for its last reports, and the socket
+# timeout where no background thread can send them.
+EXIT_LIMIT_S = 3.0
 # The intake's body limit (maxErrorsIngestBodyBytes in its errors_parse.go).
 # Checked before sending because the intake refuses a declared length without
 # reading the body, which urllib reports as a broken pipe, not as a 413.
@@ -83,13 +87,55 @@ _REMOVED_HEADERS = {"authorization", "proxy-authorization", "cookie", "set-cooki
 # many users hit this" answerable, and it is not contact data.
 _REMOVED_USER_FIELDS = ("user.email", "user.username")
 
-_URL_CREDS_RE = re.compile(r"\b([a-zA-Z][a-zA-Z0-9+.-]{0,31})://[^\s/@:]+:[^\s/@]+@")
-_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b")
-_PREFIXED_KEY_RE = re.compile(r"\b(?:sk|pk|rk|ghp|gho|ghs|xox[a-z]|rua|rue|ru_live|whsec)_[A-Za-z0-9_-]{8,}")
-_AWS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
+_URL_CREDS_RE = re.compile(r"(?a:\b)([a-zA-Z][a-zA-Z0-9+.-]{0,31})://[^\s/@:]*:[^\s/@]+@")
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b", re.ASCII)
+_PREFIXED_KEY_RE = re.compile(r"\b(?:sk|pk|rk|ghp|gho|ghs|xox[a-z]|rua|rue|ru_live|whsec)_[A-Za-z0-9_-]{8,}", re.ASCII)
+_AWS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", re.ASCII)
 _CARD_RE = re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)")
-_HEX_RE = re.compile(r"\b[0-9a-fA-F]{32,}\b")
+_HEX_RE = re.compile(r"\b[0-9a-fA-F]{32,}\b", re.ASCII)
 _BASE64_RE = re.compile(r"(?<![A-Za-z0-9+_=-])[A-Za-z0-9+_-]{40,}={0,2}")
+
+# The secrets known by their shape: secretFormats in errors-js/scrub-vectors.json,
+# which names each one and is compared with these lists by the tests. Change it
+# there and in all five SDKs together.
+_SECRET_BEFORE = r"(^|[^A-Za-z0-9]|\\(?:[nrt]|u[0-9A-Fa-f]{4})|%(?:25)*[0-7][0-9A-Fa-f]|\[[0-9;]{1,16}m)"
+_SECRET_AFTER = r"[A-Za-z0-9+_-]*"
+_SECRET_TOKENS = (
+    r"gh[pousr]_[A-Za-z0-9_-]{16,}(?:\.[A-Za-z0-9_-]{16,}){0,2}|github_pat_[A-Za-z0-9_]{20,}",
+    r"gl(?:pat|dt|rt|rtr|cbt|ptt|ft|imt|agent|oas|soat|ffct|wt)-[A-Za-z0-9_-]{16,}(?:\.[A-Za-z0-9_-]{2,}){0,2}|GR1348941[A-Za-z0-9_-]{16,}",
+    r"xox[a-z](?:\.xox[a-z])?-(?:[A-Za-z0-9-]|\[scrubbed\]){6,}|x(?:app|wfp)-[0-9]-(?:[A-Za-z0-9-]|\[scrubbed\]){6,}",
+    r"(?:bot)?[0-9]{8,12}(?::|%(?:25)*3[Aa])AA[A-Za-z0-9_-]{20,}",
+    r"(?:[MNO][DTjz][AEIMQUYcgk][0-5w-z]){5,}[A-Za-z0-9]{0,4}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{20,}",
+    r"AIza[A-Za-z0-9_-]{30,}|AQ\.A[A-Za-z0-9_-]{20,}|ya29\.[A-Za-z0-9_-]{20,}|GOCSPX-[A-Za-z0-9_-]{20,}|1//0[A-Za-z0-9_-]{20,}",
+    r"sk-(?:ant|proj|svcacct|admin|None|or|lf)-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9]{20,}",
+    r"(?:hf|r8|gsk)_[A-Za-z0-9]{30,}|(?:pplx|xai|csk)-[A-Za-z0-9]{30,}|(?:nvapi|tvly)-[A-Za-z0-9_-]{24,}|lsv2_(?:pt|sk)_[A-Za-z0-9_]{24,}|pcsk_[A-Za-z0-9_]{24,}",
+    r"[spr]k_(?:live|test|prod|org)_[A-Za-z0-9_-]{8,}|(?:sub_)?whsec_[A-Za-z0-9_+/=-]{8,}",
+    r"ru_(?:live|staff|client|ev|wb|scim)_[a-z_-]{0,60}[A-Z0-9][A-Za-z0-9_-]{7,}|ru[ae]_[0-9a-f]{8,}|hb_[a-z_-]{0,60}[A-Z0-9][A-Za-z0-9_-]{7,}",
+    r"(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b|ABSK[A-Za-z0-9+/]{30,}={0,2}|bedrock-api-key-[A-Za-z0-9+/=_-]{16,}",
+    r"[A-Za-z0-9_~.]{3}[0-9]Q~[A-Za-z0-9_~.-]{30,}",
+    r"cf(?:k|ut|at|oat|ast)_[A-Za-z0-9_-]{30,}|do[oprs]_v1_[0-9a-f]{30,}|fo1_[A-Za-z0-9_-]{30,}|fm[12][ar]?_(?:[A-Za-z0-9+/=]|\[scrubbed\]){20,}|HRKU-[A-Za-z0-9_-]{30,}|nf[a-z]_[A-Za-z0-9]{30,}|vc[a-z]_[A-Za-z0-9]{24,}|vercel_blob_rw_[A-Za-z0-9_]{20,}",
+    r"sbp_[0-9a-f]{30,}|sb_secret_[A-Za-z0-9_-]{20,}|pscale_(?:tkn|pw|oauth)_[A-Za-z0-9_=.-]{20,}|dapi[0-9a-f]{32}",
+    r"shp[a-z]{2}_[A-Za-z0-9]{24,}|sq0[a-z]{3}-[A-Za-z0-9_-]{20,}|EAA[A-Za-z0-9_-]{40,}",
+    r"SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|re_[A-Za-z0-9]{8}_[A-Za-z0-9]{20,}|x(?:keysib|smtpsib)-[A-Za-z0-9-]{20,}|key-[0-9a-f]{32}",
+    r"npm_[A-Za-z0-9]{30,}|pypi-AgE[A-Za-z0-9_-]{16,}|rubygems_[0-9a-f]{40,}|cio[A-Za-z0-9]{32}|oy2[a-z0-9]{43}|dckr_[a-z]{3}_[A-Za-z0-9_-]{20,}",
+    r"lin_(?:api|oauth)_[A-Za-z0-9]{30,}|ntn_[A-Za-z0-9]{30,}|secret_[A-Za-z0-9]{40,}|AT(?:ATT|CTT)3[A-Za-z0-9_=-]{20,}|PMAK-[0-9a-f]{20,}-[0-9a-f]{20,}|NR(?:AK|II|AA|RA|BR)-[A-Za-z0-9_-]{20,}|sntry[a-z]_[A-Za-z0-9_+/=.-]{20,}|gl(?:sa|c)_[A-Za-z0-9_+/=]{30,}|hv[sbr]\.[A-Za-z0-9_-]{20,}|dt0[a-z][0-9]{2}\.[A-Za-z0-9]{20,}\.[A-Za-z0-9]{20,}|pul-[0-9a-f]{40}|ops_eyJ[A-Za-z0-9+/=_-]{20,}|access-(?:sandbox|development|production)-[0-9a-f-]{20,}|FLWSECK(?:_TEST)?-[A-Za-z0-9-]{12,}|oauth:[a-z0-9]{30}",
+    r"eyJ[A-Za-z0-9]{4,}\.(?:eyJ[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]+)?|[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]{4,}){1,3})",
+    r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----(?:[^-]*(?:-[^-]+)*-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----|(?:[ \t\r\n]|\\[nr])+(?:[A-Za-z0-9+/]{20,}|\[scrubbed\])(?:[A-Za-z0-9+/= \t\r\n\\]|\[scrubbed\])*)",
+)
+_SECRET_ADDRESSES = (
+    r"(hooks\.slack\.com(?:/|\\/|%(?:25)*2[Ff])(?:services|workflows|triggers)(?:/|\\/|%(?:25)*2[Ff]))(?:[A-Za-z0-9_+/=~-]|[.@:][A-Za-z0-9]|%(?:25)*(?:2[BbFf]|3[AaDd]|40)|\\/|\[scrubbed\]){8,}",
+    r"(discord(?:app)?\.com/api/(?:v[0-9]{1,2}/)?webhooks/(?:[0-9]{5,20}|\[scrubbed\])/)[A-Za-z0-9_+-]{8,}",
+    r"(webhook\.office\.com/webhookb2/)(?:[A-Za-z0-9_+/=~-]|[.@:][A-Za-z0-9]|%(?:25)*(?:2[BbFf]|3[AaDd]|40)|\\/|\[scrubbed\]){8,}",
+    r"(hooks\.zapier\.com/hooks/(?:catch|standard)/|hook\.[a-z0-9.]{2,12}\.make\.com/|maker\.ifttt\.com/[a-z/_0-9A-Z-]{1,80}/key/)(?:[A-Za-z0-9_+/=~-]|[.@:][A-Za-z0-9]|%(?:25)*(?:2[BbFf]|3[AaDd]|40)|\\/|\[scrubbed\]){8,}",
+    r"(AccountKey=)(?:[A-Za-z0-9_+/=~-]|[.@:][A-Za-z0-9]|%(?:25)*(?:2[BbFf]|3[AaDd]|40)|\\/|\[scrubbed\]){20,}",
+    r"([Bb]earer(?:[ +]|%20))(?:[A-Za-z0-9_+/=~-]|[.@:][A-Za-z0-9]|%(?:25)*(?:2[BbFf]|3[AaDd]|40)|\\/|\[scrubbed\]){20,}",
+)
+_TOKEN_RE = re.compile("%s(?:%s)%s" % (_SECRET_BEFORE, "|".join(_SECRET_TOKENS), _SECRET_AFTER), re.ASCII)
+_ADDRESS_RE = re.compile("(?:%s)" % "|".join(_SECRET_ADDRESSES), re.ASCII)
+_ADDRESS_HINTS = (".com", "AccountKey=", "earer")
+_KEEP_BEFORE = r"\g<1>" + SCRUBBED
+_KEEP_ADDRESS = "".join(r"\g<%d>" % (i + 1) for i in range(len(_SECRET_ADDRESSES))) + SCRUBBED
+
 # Key-name denylist (REA-474): see errors-js/scrub.ts's module doc
 # for the full rationale. Matched against whole camelCase/snake_case
 # segments (and contiguous joins of them) so "tokenizer" and "authentic"
@@ -422,6 +468,9 @@ def _scrub_url_creds(match: "re.Match[str]") -> str:
 def scrub_string(value: str) -> str:
     """The pattern rules, in the shared order (see scrub-vectors.json)."""
     out = _URL_CREDS_RE.sub(_scrub_url_creds, value)
+    out = _TOKEN_RE.sub(_KEEP_BEFORE, out)
+    if any(hint in out for hint in _ADDRESS_HINTS):
+        out = _ADDRESS_RE.sub(_KEEP_ADDRESS, out)
     out = _JWT_RE.sub(SCRUBBED, out)
     out = _PREFIXED_KEY_RE.sub(SCRUBBED, out)
     out = _AWS_KEY_RE.sub(SCRUBBED, out)
@@ -853,6 +902,23 @@ def _detect_device() -> "dict | None":
         return None
 
 
+def _runs(thread) -> bool:
+    """Whether a thread is about to start, or started and has not ended."""
+    return thread is not None and (thread.ident is None or thread.is_alive())
+
+
+def _may_be_terminated() -> bool:
+    """A daemon child of multiprocessing, such as a worker of a Pool, is killed
+    once its parent has the results, and nothing runs in it then. So a capture
+    waits there, unless that would hold an event loop: ASGI servers start such
+    children too, and stop them in order."""
+    process = sys.modules.get("multiprocessing.process")
+    if process is None or process.parent_process() is None or not process.current_process().daemon:
+        return False
+    asyncio = sys.modules.get("asyncio")
+    return asyncio is None or asyncio._get_running_loop() is None
+
+
 class _Transport:
     """Batched, buffered, backed-off delivery. Mirrors
     errors-js/client.ts: over_quota pauses until the reset instant,
@@ -862,12 +928,16 @@ class _Transport:
     batch that is too large is halved until it fits, and an event that is too
     large on its own is dropped and counted.
 
+    With `background` a capture only adds its event, and one daemon thread per
+    process sends and tries again, so a silent service never holds the caller.
+    Without it the caller sends.
+
     One thread sends at a time, one batch per turn, so no event is sent twice
     side by side. A caller sends or waits only until the events that were
     there when it called are gone or delivery backs off, so events that other
     threads add meanwhile never hold it."""
 
-    def __init__(self, endpoint, opener=None, now=None, log=None):
+    def __init__(self, endpoint, opener=None, now=None, log=None, background=False, timeout_s=SEND_TIMEOUT_S):
         self._endpoint = endpoint
         self._opener = opener or self._http_post
         self._now = now or time.time
@@ -888,19 +958,26 @@ class _Transport:
         self._paused_until = 0.0
         self._disabled = False
         self._logged_kinds: "set[str]" = set()
+        self._background = background
+        self._timeout_s = self._full_timeout_s = timeout_s
+        self._wake = threading.Condition(self._lock)
+        self._worker = None
+        self._closing = False
+        self._quiet = False
+        self._unanswered = False
 
     def _http_post(self, url: str, body: bytes):
         req = urllib.request.Request(
             url, data=body, headers={"content-type": "application/json"}, method="POST"
         )
         try:
-            with urllib.request.urlopen(req, timeout=SEND_TIMEOUT_S) as res:
+            with urllib.request.urlopen(req, timeout=self._timeout_s) as res:
                 return res.status, res.read()
         except urllib.error.HTTPError as err:
             return err.code, err.read()
 
     def _log_once(self, kind: str, message: str) -> None:
-        if kind in self._logged_kinds:
+        if self._quiet or kind in self._logged_kinds:
             return
         self._logged_kinds.add(kind)
         try:
@@ -909,6 +986,7 @@ class _Transport:
             pass
 
     def enqueue(self, event: dict) -> None:
+        self._notice_fork()
         with self._lock:
             if self._disabled:
                 return
@@ -921,19 +999,134 @@ class _Transport:
             self._events.append(event)
             self._enqueued += 1
             target = self._enqueued
-        self._send_until(target)
+        if not self._background:
+            self._send_until(target)
+            return
+        self._ensure_worker()
+        with self._lock:
+            self._wake.notify()
+        if _exit_deadline is not None:
+            self.finish(_exit_deadline)
+        elif not self._unanswered and _may_be_terminated():
+            self._unanswered = not self._wait(time.monotonic() + EXIT_LIMIT_S)
 
     def flush(self) -> None:
-        """Sends what is due. Never raises."""
-        self._send_until(self._enqueued)
+        """Sends what is due, for at most SEND_TIMEOUT_S with a background
+        thread. Never raises."""
+        if self._background:
+            self._wait(time.monotonic() + SEND_TIMEOUT_S)
+        else:
+            self._send_until(self._enqueued)
 
-    def _send_until(self, target: int) -> None:
-        """Returns once the first `target` events ever enqueued are gone, or
-        nothing is due."""
+    def finish(self, deadline: float, quiet: bool = True) -> None:
+        """flush() for the end of the process, until `deadline`. A thread that
+        still sends after it prints nothing: the interpreter is going away."""
+        if not self._background:
+            return
+        self._wait(deadline, last=True)
+        self._quiet = quiet
+
+    def finish_abruptly(self, deadline: float) -> None:
+        """finish() for os._exit(), which a signal handler may call while the
+        thread it interrupts holds the lock. So this takes none."""
+        worker = self._worker
+        if self._pid != os.getpid() or worker is None or worker is threading.current_thread():
+            return
+        while worker.is_alive() and (self._sender is not None or self._due()) and time.monotonic() < deadline:
+            time.sleep(0.005)
+
+    def close(self, join_timeout_s: float = 0.0) -> None:
+        """Ends the background thread once nothing is due."""
+        with self._lock:
+            self._closing = True
+            self._wake.notify_all()
+            worker = self._worker
+        if worker is not None and worker.is_alive() and worker is not threading.current_thread():
+            worker.join(join_timeout_s)
+
+    def exit_deadline(self) -> float:
+        """A process that ends waits EXIT_LIMIT_S in all, so what a capture or
+        the end of the lifespan waited in vain counts."""
+        return time.monotonic() + (0.0 if self._unanswered else _exit_left_s)
+
+    def _wait(self, deadline: float, last: bool = False) -> bool:
+        """Until the events so far are gone, delivery backs off or `deadline`,
+        and then False."""
+        self._notice_fork()
+        if self._worker is threading.current_thread():
+            return True
+        alive = not self._events or self._ensure_worker()
+        with self._lock:
+            target = self._enqueued
+            while alive and (self._pending(target) or (last and self._sender is not None)):
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return False
+                self._turn.wait(left)
+                alive = self._worker is not None
+        if not alive:
+            # At the thread limit of the process, or while Python shuts down.
+            self._send_until(target, deadline)
+        return True
+
+    def _ensure_worker(self) -> bool:
+        """False when no thread can be started; the events then wait for the
+        next capture. Never call it with the lock held: start() waits for the
+        thread, and under gevent or eventlet a thread that needs a lock made
+        before their patch would stop the whole process."""
+        with self._lock:
+            if _runs(self._worker):
+                return True
+            worker = threading.Thread(target=self._work, name=SEND_THREAD_NAME, daemon=True)
+            self._worker = worker
         try:
-            if self._pid != os.getpid():
-                # The thread that was sending does not exist after a fork.
-                self._turn, self._sender, self._pid = threading.Condition(self._lock), None, os.getpid()
+            worker.start()
+        except RuntimeError:
+            with self._lock:
+                if self._worker is worker:
+                    self._worker = None
+                self._turn.notify_all()
+            return False
+        _finish_in_child_process()
+        return True
+
+    def _work(self) -> None:
+        while True:
+            with self._lock:
+                while not self._due():
+                    if self._closing:
+                        return
+                    self._wake.wait(self._idle_s())
+                target = self._enqueued
+            self._send_until(target)
+
+    def _idle_s(self) -> "float | None":
+        if self._disabled or not self._events:
+            return None
+        return min(max(max(self._next_attempt_at, self._paused_until) - self._now(), 0.01), 3600.0)
+
+    def _notice_fork(self) -> None:
+        if self._pid != os.getpid():
+            self.after_fork()
+
+    def after_fork(self) -> None:
+        """No other thread exists in a forked child, and one of them may have
+        held the lock. What the parent's thread was about to send stays its."""
+        self._lock = threading.Lock()
+        self._turn = threading.Condition(self._lock)
+        self._wake = threading.Condition(self._lock)
+        self._sender, self._worker, self._pid = None, None, os.getpid()
+        self._timeout_s = self._full_timeout_s
+        if self._background:
+            self._events = []
+            self._unanswered = False
+            self._dropped_since_report = self._in_flight = self._evicted_in_flight = 0
+
+    def _send_until(self, target: int, deadline: "float | None" = None) -> None:
+        """Returns once the first `target` events ever enqueued are gone,
+        nothing is due, or `deadline` has passed."""
+        try:
+            self._notice_fork()
             me = threading.get_ident()
             if self._sender == me:
                 # Called from the log callback or a signal handler inside this
@@ -945,9 +1138,17 @@ class _Transport:
                 try:
                     with self._turn:
                         while self._sender is not None and self._pending(target):
-                            self._turn.wait()
+                            left = None if deadline is None else deadline - time.monotonic()
+                            if left is not None and left <= 0:
+                                return
+                            self._turn.wait(left)
                         if not self._pending(target):
                             return
+                        if deadline is not None:
+                            left = deadline - time.monotonic()
+                            if left <= 0:
+                                return
+                            self._timeout_s = min(self._full_timeout_s, left)
                         self._sender = me
                     going = self._send_batch()
                 finally:
@@ -955,11 +1156,13 @@ class _Transport:
                         if self._sender == me:
                             self._settle()
                             self._sender = None
+                            self._unanswered = False
+                            self._timeout_s = self._full_timeout_s
                             target = max(target, self._nested_target)
                             self._nested_target = 0
                             self._turn.notify_all()
         except Exception as failure:  # belt and braces: never crash the host
-            self._log_once("internal", "delivery failed internally: %r" % (failure,))
+            self._back_off("internal", "delivery failed internally: %r" % (failure,))
 
     def _pending(self, target: int) -> bool:
         return self._enqueued - len(self._events) < target and self._due()
@@ -1145,6 +1348,12 @@ _startup_task: "contextvars.ContextVar" = contextvars.ContextVar("realuptime_err
 _SCOPE_KEY = "realuptime_errors.scope"
 _hook_installed = False
 _previous_excepthook = None
+_CAPTURED_KEY = "__realuptime_errors_captured__"
+SEND_THREAD_NAME = "realuptime-errors-send"
+_exit_deadline: "float | None" = None
+_exit_left_s = EXIT_LIMIT_S
+_exit_hook_installed = False
+_child_hook_pid = None
 
 # The ingest route's path shape: /api/errors/v1/ingest/<key>, an optional
 # trailing slash, nothing else. Mirrors errors-js/index.ts's
@@ -1186,6 +1395,7 @@ def init(
     include_local_variables=False,
     scrub_rules=None,
     fetch_scrub_rules=True,
+    background=True,
     _opener=None,
     _now=None,
     _log=None,
@@ -1221,8 +1431,15 @@ def init(
                               re-uses it rather than starting a second one,
                               and an interpreter-exit hook stops and joins it
                               for at most SCRUB_FETCH_EXIT_JOIN_S so process
-                              shutdown is never delayed by more than that."""
-    global _state
+                              shutdown is never delayed by more than that.
+
+      background              send on one background thread, so a capture
+                              never waits for the network. Default True. False
+                              sends inside every capture. So does True where
+                              a background thread does not run: in AWS Lambda,
+                              and in uWSGI unless it has `enable-threads` with
+                              `lazy-apps` or `py-call-uwsgi-fork-hooks`."""
+    global _state, _exit_left_s
     try:
         log_fn = _log or (lambda message: print(message, file=sys.stderr))
         if not dsn or not isinstance(dsn, str):
@@ -1234,7 +1451,20 @@ def init(
                 "expected https://<host>/api/errors/v1/ingest/<key>. Error reporting is disabled."
             )
             return
-        transport = _Transport(dsn, opener=_opener, now=_now, log=_log)
+        threads_run, may_start = _uwsgi_threads()
+        threads_run = threads_run and not os.environ.get("AWS_LAMBDA_FUNCTION_NAME")
+        transport = _Transport(
+            dsn,
+            opener=_opener,
+            now=_now,
+            log=_log,
+            background=bool(background) and threads_run,
+            timeout_s=SEND_TIMEOUT_S if threads_run else EXIT_LIMIT_S,
+        )
+        if _state is not None:
+            _state.transport.close()
+        _install_exit_hook()
+        _exit_left_s = EXIT_LIMIT_S
         _state = _State(
             dsn,
             release,
@@ -1249,13 +1479,113 @@ def init(
             _state.custom_scrub = compile_custom_scrub_rules(scrub_rules)
         if capture_unhandled:
             _install_excepthook()
-        if fetch_scrub_rules:
+        if fetch_scrub_rules and may_start:
             _start_scrub_fetch(_state, _rules_fetcher or _http_get)
     except Exception as failure:
         try:
             print("[realuptime-errors] init failed: %r" % (failure,), file=sys.stderr)
         except Exception:
             pass
+
+
+def _uwsgi_threads() -> "tuple[bool, bool]":
+    """Whether a thread runs in the workers, and whether one may start at once.
+    uWSGI needs threads enabled for the first and, when it loads the app before
+    it forks the workers, its fork hooks. A thread that runs during that fork,
+    or that starts without threads enabled, can stop the whole app."""
+    options = getattr(sys.modules.get("uwsgi"), "opt", None)
+    if not isinstance(options, dict):
+        return True, True
+
+    def on(name):
+        value = options.get(name, False)
+        value = value.decode("ascii", "replace") if isinstance(value, bytes) else str(value)
+        return value.strip().lower() in ("true", "1", "yes", "on")
+
+    threads = "threads" in options or on("enable-threads")
+    lazy = threads and (on("lazy-apps") or on("lazy"))
+    return lazy or (threads and on("py-call-uwsgi-fork-hooks")), lazy
+
+
+def _install_exit_hook() -> None:
+    global _exit_hook_installed
+    if _exit_hook_installed:
+        return
+    _exit_hook_installed = True
+    atexit.register(_finish)
+    _finish_before_os_exit()
+    if hasattr(os, "register_at_fork"):
+        os.register_at_fork(after_in_child=_after_fork)
+
+
+def _finish_before_os_exit() -> None:
+    """RQ, Airflow and others end each job's process with os._exit(), which
+    runs no exit hooks."""
+    end = os._exit
+
+    def _exit(status):
+        try:
+            if _state is not None:
+                _state.transport.finish_abruptly(_exit_deadline or _state.transport.exit_deadline())
+        finally:
+            end(status)
+
+    os._exit = _exit
+
+
+def _finish() -> None:
+    """The end of the process: at most EXIT_LIMIT_S for the last reports and
+    the rules fetch together. Never raises."""
+    global _exit_deadline
+    try:
+        if _exit_deadline is None:
+            _exit_deadline = (
+                time.monotonic() + _exit_left_s if _state is None else _state.transport.exit_deadline()
+            )
+        _stop_scrub_fetch(0)
+        if _state is not None:
+            _state.transport.finish(_exit_deadline)
+        _stop_scrub_fetch(max(0.0, min(SCRUB_FETCH_EXIT_JOIN_S, _exit_deadline - time.monotonic())))
+    except Exception:
+        pass
+
+
+def _finish_lifespan() -> None:
+    """Some ASGI servers, such as uvicorn, end by the signal that stopped them
+    and run no atexit hooks, so the last reports go out before the app says
+    that it has shut down. A wait here shortens the next one."""
+    global _exit_left_s
+    try:
+        if _state is not None:
+            started = time.monotonic()
+            _state.transport.finish(started + _exit_left_s, quiet=False)
+            _exit_left_s = max(0.0, _exit_left_s - (time.monotonic() - started))
+    except Exception:
+        pass
+
+
+def _after_fork() -> None:
+    global _scrub_fetch_lock, _scrub_fetch_thread
+    try:
+        _scrub_fetch_lock = threading.Lock()
+        _scrub_fetch_thread = None
+        if _state is not None:
+            _state.transport.after_fork()
+    except Exception:
+        pass
+
+
+def _finish_in_child_process() -> None:
+    """A child of multiprocessing ends without running atexit hooks."""
+    global _child_hook_pid
+    try:
+        process = sys.modules.get("multiprocessing.process")
+        if process is None or process.parent_process() is None or _child_hook_pid == os.getpid():
+            return
+        sys.modules["multiprocessing.util"].Finalize(None, _finish, exitpriority=-100)
+        _child_hook_pid = os.getpid()
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -1289,13 +1619,13 @@ _scrub_fetch_stop = threading.Event()
 # At most one job waits here: a second init() replaces the pending fetch
 # rather than queueing behind it, because only the newest state matters.
 _scrub_fetch_job: "list" = []
-_scrub_fetch_atexit_registered = False
 
 
 def _start_scrub_fetch(for_state, fetcher) -> None:
     """Hands the fetch to the process's one fetch thread, starting it if it
     is not already running. Never raises."""
-    global _scrub_fetch_thread, _scrub_fetch_atexit_registered
+    global _scrub_fetch_thread
+    thread = None
     try:
         with _scrub_fetch_lock:
             _scrub_fetch_stop.clear()
@@ -1303,18 +1633,17 @@ def _start_scrub_fetch(for_state, fetcher) -> None:
             _scrub_fetch_job.append((for_state, fetcher))
             # A fetch already in flight picks this up when it returns. Never
             # stack a second thread on top of a stuck one.
-            if _scrub_fetch_thread is not None and _scrub_fetch_thread.is_alive():
+            if _runs(_scrub_fetch_thread):
                 return
-            if not _scrub_fetch_atexit_registered:
-                atexit.register(_stop_scrub_fetch, SCRUB_FETCH_EXIT_JOIN_S)
-                _scrub_fetch_atexit_registered = True
-            _scrub_fetch_thread = threading.Thread(
+            thread = _scrub_fetch_thread = threading.Thread(
                 target=_scrub_fetch_worker, name=SCRUB_FETCH_THREAD_NAME, daemon=True
             )
-            _scrub_fetch_thread.start()
+        # Outside the lock, as in _Transport._ensure_worker.
+        thread.start()
     except Exception:
         # init() never raises, and reporting still works on the defaults.
-        pass
+        if thread is not None and _scrub_fetch_thread is thread:
+            _scrub_fetch_thread = None
 
 
 def _scrub_fetch_worker() -> None:
@@ -1385,6 +1714,31 @@ def _scrub_for(state, event: dict) -> dict:
     return apply_custom_scrub_rules(scrub_event(event, state.allow_fields), state.custom_scrub)
 
 
+def _mark_captured(exc) -> None:
+    try:
+        exc.__dict__[_CAPTURED_KEY] = id(exc)
+    except Exception:
+        pass
+
+
+def _already_captured(exc) -> bool:
+    """Whether the error the program ends from was reported before: this very
+    object, the one it was raised `from`, or every member of its group. An
+    error raised while another one was handled is a different error."""
+    try:
+        seen = set()
+        while exc is not None and id(exc) not in seen:
+            seen.add(id(exc))
+            if exc.__dict__.get(_CAPTURED_KEY) == id(exc):
+                return True
+            if isinstance(exc, getattr(builtins, "BaseExceptionGroup", ())):
+                return all(_already_captured(member) for member in exc.exceptions)
+            exc = exc.__cause__
+    except Exception:
+        pass
+    return False
+
+
 def _install_excepthook():
     global _hook_installed, _previous_excepthook
     if _hook_installed:
@@ -1393,8 +1747,8 @@ def _install_excepthook():
 
     def hook(exc_type, exc, tb):
         try:
-            capture_exception(exc)
-            flush()
+            if not isinstance(exc, KeyboardInterrupt) and not _already_captured(exc):
+                capture_exception(exc)
         except Exception:
             pass
         if _previous_excepthook:
@@ -1511,6 +1865,40 @@ def _open_asgi_scope(scope) -> "_Unit | None":
     except Exception:
         pass
     return None
+
+
+class _Lifespan:
+    """The two channels of one ASGI lifespan call."""
+
+    def __init__(self, receive, send):
+        self._receive = receive
+        self._send = send
+        self._asked = False
+
+    def refused(self, exc) -> bool:
+        """Whether the app told the server that it has no lifespan support, as
+        Django, Channels and WSGI wrappers do before they receive anything. Any
+        other failure, such as a database that is away, is an error."""
+        if self._asked:
+            return False
+        text = str(exc).lower()
+        return isinstance(exc, (AssertionError, NotImplementedError)) or "lifespan" in text or "scope" in text
+
+    async def receive(self):
+        global _exit_left_s
+        self._asked = True
+        message = await self._receive()
+        if message.get("type") == "lifespan.startup":
+            _exit_left_s = EXIT_LIMIT_S
+        return message
+
+    async def send(self, message):
+        if message.get("type") in ("lifespan.shutdown.complete", "lifespan.shutdown.failed"):
+            aio = sys.modules.get("asyncio")
+            loop = aio._get_running_loop() if aio is not None else None
+            if loop is not None:
+                await loop.run_in_executor(None, _finish_lifespan)
+        await self._send(message)
 
 
 def _close_scope(unit, restore=True) -> None:
@@ -1818,6 +2206,8 @@ def capture_exception(exc, request=None, fingerprint=None, release=None, environ
                 str(exc), None, None, request=request, fingerprint=fingerprint, release=release, environment=environment, **extra
             )
         state.transport.enqueue(_scrub_for(state, event))
+        if isinstance(exc, BaseException):
+            _mark_captured(exc)
     except Exception as failure:
         try:
             print("[realuptime-errors] capture_exception failed: %r" % (failure,), file=sys.stderr)
@@ -1849,7 +2239,8 @@ def capture_message(message, request=None, fingerprint=None, release=None, envir
 
 
 def flush():
-    """Delivers anything buffered. Never raises."""
+    """Delivers anything buffered and returns when that is done, or after
+    SEND_TIMEOUT_S. Never raises."""
     try:
         if _state is not None:
             _state.transport.flush()
@@ -1863,6 +2254,8 @@ def _close():
     from leaving live threads behind; see the shutdown note above."""
     global _state, _hook_installed
     _stop_scrub_fetch(SCRUB_FETCH_JOIN_S)
+    if _state is not None:
+        _state.transport.close(SCRUB_FETCH_JOIN_S)
     _state = None
     if _hook_installed and _previous_excepthook is not None:
         sys.excepthook = _previous_excepthook
@@ -1898,13 +2291,19 @@ class WsgiMiddleware:
 
 
 class AsgiMiddleware:
-    """ASGI counterpart of WsgiMiddleware, http scope only."""
+    """ASGI counterpart of WsgiMiddleware. An app without lifespan support,
+    such as Django, refuses that call by raising before it receives anything;
+    the server expects that, so it is not reported."""
 
     def __init__(self, app):
         self._app = app
 
     async def __call__(self, scope, receive, send):
         unit = _open_asgi_scope(scope)
+        lifespan = None
+        if scope.get("type") == "lifespan":
+            lifespan = _Lifespan(receive, send)
+            receive, send = lifespan.receive, lifespan.send
         try:
             await self._app(scope, receive, send)
         except Exception as exc:
@@ -1912,7 +2311,7 @@ class AsgiMiddleware:
                 if scope.get("type") == "http":
                     request = {"method": scope.get("method"), "path": scope.get("path")}
                     capture_exception(exc, request=request)
-                else:
+                elif lifespan is None or not lifespan.refused(exc):
                     capture_exception(exc)
             except Exception:
                 pass

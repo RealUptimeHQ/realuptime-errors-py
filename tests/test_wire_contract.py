@@ -19,6 +19,7 @@ ALLOWED_IMPORTS = {
     "uuid",
     "__future__",
     "atexit",
+    "builtins",
     "contextvars",
     "json",
     "re",

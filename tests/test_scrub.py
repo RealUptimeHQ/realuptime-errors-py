@@ -5,9 +5,11 @@ source of truth for scrub semantics across the JS SDK, this SDK, and the
 server's second net; this suite must never grow expectations of its own.
 """
 
+import hashlib
 import json
 import os
 import sys
+import time
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -32,6 +34,11 @@ BASE = {
 def load_vectors():
     with open(VECTORS_PATH, encoding="utf-8") as fh:
         return json.load(fh)["vectors"]
+
+
+def load_formats():
+    with open(VECTORS_PATH, encoding="utf-8") as fh:
+        return json.load(fh)["secretFormats"]
 
 
 class TestScrubVectors(unittest.TestCase):
@@ -61,6 +68,57 @@ class TestScrubVectors(unittest.TestCase):
         self.assertEqual(event, snapshot)
 
 
+class TestSecretFormats(unittest.TestCase):
+    """The secrets known by their shape, shared with every SDK."""
+
+    formats = load_formats()
+
+    def values(self):
+        for kind in ("tokens", "addresses"):
+            for entry in self.formats[kind]:
+                for head, tail in entry["values"]:
+                    yield entry["name"], head, tail
+
+    def test_carries_exactly_the_shared_patterns(self):
+        self.assertEqual(realuptime_errors._SECRET_BEFORE, self.formats["before"])
+        self.assertEqual(realuptime_errors._SECRET_AFTER, self.formats["after"])
+        for kind, patterns in (
+            ("tokens", realuptime_errors._SECRET_TOKENS),
+            ("addresses", realuptime_errors._SECRET_ADDRESSES),
+        ):
+            self.assertEqual(list(patterns), [entry["pattern"] for entry in self.formats[kind]])
+
+    def test_hides_every_value_in_every_frame(self):
+        results = []
+        for name, head, tail in self.values():
+            for frame in self.formats["frames"]:
+                out = realuptime_errors.scrub_string(frame.replace("{}", head + tail))
+                left = [tail[i : i + 8] for i in range(len(tail) - 7) if tail[i : i + 8] in out]
+                self.assertEqual(left, [], "%s in %s" % (name, frame))
+                self.assertEqual(realuptime_errors.scrub_string(out), out)
+                results.append(out)
+        digest = hashlib.sha256("\n".join(results).encode("utf-8")).hexdigest()
+        self.assertEqual(digest, self.formats["digest"])
+
+    def test_hides_one_in_every_field_of_an_event(self):
+        value = "".join(self.formats["tokens"][0]["values"][0])
+        template = json.dumps(dict(BASE, **self.formats["event"]))
+        event = json.loads(template.replace("{}", value))
+        expected = json.loads(template.replace("{}", "[scrubbed]"))
+        self.assertEqual(realuptime_errors.scrub_event(event), expected)
+
+    def test_leaves_ordinary_text_alone(self):
+        for text in self.formats["stays"]:
+            self.assertEqual(realuptime_errors.scrub_string(text), text)
+
+    def test_stays_fast_on_a_long_text_made_of_beginnings(self):
+        for name, head, tail in self.values():
+            hostile = ((head + tail[:6]) * 400)[:4000]
+            started = time.perf_counter()
+            realuptime_errors.scrub_string(hostile)
+            self.assertLess(time.perf_counter() - started, 0.25, name)
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -70,8 +128,6 @@ class TestScrubLinearTime(unittest.TestCase):
     customer's own process: a pattern that backtracks on it stalls their app."""
 
     def test_hostile_scheme_and_colon_run_is_fast(self):
-        import time
-
         hostile = "a." * 300 + "://" + ":" * 2000
         started = time.perf_counter()
         realuptime_errors.scrub_string(hostile)

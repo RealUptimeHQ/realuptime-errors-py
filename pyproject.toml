@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "realuptime-errors"
-version = "0.4.5"
-description = "Zero-dependency error tracking SDK for Python (WSGI/ASGI), part of RealUptime Errors."
+version = "0.5.0"
+description = "Zero-dependency error tracking SDK for Python (Django, Flask, FastAPI, Celery, WSGI, ASGI), part of RealUptime Errors."
 readme = "README.md"
 requires-python = ">=3.8"
 license = { text = "MIT" }
@@ -17,4 +17,4 @@ Repository = "https://github.com/RealUptimeHQ/realuptime-errors-py"
 Issues = "https://github.com/RealUptimeHQ/realuptime-errors-py/issues"
 
 [tool.setuptools]
-py-modules = ["realuptime_errors"]
+py-modules = ["realuptime_errors","realuptime_errors_celery","realuptime_errors_django","realuptime_errors_fastapi","realuptime_errors_flask"]
